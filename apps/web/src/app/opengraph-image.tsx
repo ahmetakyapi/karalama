@@ -1,7 +1,6 @@
 import { ImageResponse } from 'next/og';
 import { CATEGORY_COUNT, MAX_PLAYERS, WORD_COUNT_LABEL } from '@karalama/shared';
 
-export const runtime = 'edge';
 export const alt = 'Karalama — Türkçe çok oyunculu çizim oyunu';
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';

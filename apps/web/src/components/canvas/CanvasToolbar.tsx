@@ -5,7 +5,7 @@ import { COLOR_PALETTE, BRUSH_SIZES } from '@karalama/shared';
 import type { DrawTool } from '@karalama/shared';
 import { cn } from '@/lib/utils';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type JSX } from 'react';
 
 const TOOL_GROUPS: { tool: DrawTool; label: string; shortcut: string; icon: JSX.Element }[][] = [
   [
