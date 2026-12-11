@@ -3,11 +3,12 @@ import type {
   ClientToServerEvents,
   ServerToClientEvents,
 } from '@karalama/shared';
-import { categories, CHAT_RATE_LIMIT_MS, DRAW_RATE_LIMIT_MS, MAX_BOTS } from '@karalama/shared';
+import { categories, CHAT_RATE_LIMIT_MS, MAX_BOTS } from '@karalama/shared';
 import { GameManager } from '../game/GameManager';
 import { nanoid } from 'nanoid';
 import { sanitizePlayerName, sanitizeAvatarColor, sanitizeChatMessage } from '../utils/nameFilter';
-import { RateLimiter } from '../utils/rateLimit';
+import { RateLimiter, TokenBucketLimiter } from '../utils/rateLimit';
+import { sanitizeStroke, sanitizeFill, historyHasRoom } from '../utils/drawValidation';
 
 const NAME_ERROR_MESSAGES: Record<string, string> = {
   INVALID: 'Geçersiz isim',
@@ -19,7 +20,8 @@ const NAME_ERROR_MESSAGES: Record<string, string> = {
 
 // Per-socket rate limiters with automatic idle-slot GC.
 const chatLimiter = new RateLimiter({ intervalMs: CHAT_RATE_LIMIT_MS });
-const drawLimiter = new RateLimiter({ intervalMs: DRAW_RATE_LIMIT_MS });
+// One bucket for every draw:* event: bursts of 60 (fast redo/undo), ~30/s sustained.
+const drawLimiter = new TokenBucketLimiter({ burst: 60, perSecond: 30 });
 
 type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
 type GameServer = Server<ClientToServerEvents, ServerToClientEvents>;
@@ -250,6 +252,8 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Drawing Events ---
+    // Payloads are validated and rebuilt before they are stored or relayed:
+    // a bad stroke would otherwise reach every spectator and late joiner.
     socket.on('draw:stroke', (data) => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
@@ -257,21 +261,30 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
 
       if (!drawLimiter.tryConsume(socket.id)) return;
 
-      room.addStroke(data);
-      socket.to(room.code).emit('draw:stroke', data);
+      const stroke = sanitizeStroke(data);
+      if (!stroke) return;
+      if (!historyHasRoom(room.drawHistory, stroke.points.length)) return;
+
+      room.addStroke(stroke);
+      socket.to(room.code).emit('draw:stroke', stroke);
     });
 
     socket.on('draw:fill', (data) => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.currentDrawerId !== socket.id) return;
-      socket.to(room.code).emit('draw:fill', data);
+      if (!drawLimiter.tryConsume(socket.id)) return;
+
+      const fill = sanitizeFill(data);
+      if (!fill) return;
+      socket.to(room.code).emit('draw:fill', fill);
     });
 
     socket.on('draw:undo', () => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.currentDrawerId !== socket.id) return;
+      if (!drawLimiter.tryConsume(socket.id)) return;
       room.undoStroke();
       socket.to(room.code).emit('draw:undo');
     });
@@ -280,6 +293,7 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.currentDrawerId !== socket.id) return;
+      if (!drawLimiter.tryConsume(socket.id)) return;
       room.clearDrawing();
       socket.to(room.code).emit('draw:clear');
     });

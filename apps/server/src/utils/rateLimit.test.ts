@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { RateLimiter } from './rateLimit';
+import { RateLimiter, TokenBucketLimiter } from './rateLimit';
 
 const limiters: RateLimiter[] = [];
 function make(opts: { intervalMs: number; maxIdleMs?: number }) {
@@ -44,5 +44,47 @@ describe('RateLimiter', () => {
     const purged = l.sweep(2400);
     expect(purged).toBe(1);
     expect(l.size()).toBe(1);
+  });
+});
+
+describe('TokenBucketLimiter', () => {
+  const buckets: TokenBucketLimiter[] = [];
+  afterEach(() => {
+    while (buckets.length) buckets.pop()!.dispose();
+  });
+  function bucket(burst: number, perSecond: number) {
+    const b = new TokenBucketLimiter({ burst, perSecond });
+    buckets.push(b);
+    return b;
+  }
+
+  it('allows a burst, then blocks until tokens refill', () => {
+    const b = bucket(3, 10);
+    expect(b.tryConsume('a', 1000)).toBe(true);
+    expect(b.tryConsume('a', 1000)).toBe(true);
+    expect(b.tryConsume('a', 1000)).toBe(true);
+    expect(b.tryConsume('a', 1000)).toBe(false);
+    // 10/s -> one token back after 100ms
+    expect(b.tryConsume('a', 1100)).toBe(true);
+    expect(b.tryConsume('a', 1100)).toBe(false);
+  });
+
+  it('never refills past the burst size', () => {
+    const b = bucket(2, 10);
+    b.tryConsume('a', 0);
+    expect(b.tryConsume('a', 60_000)).toBe(true);
+    expect(b.tryConsume('a', 60_000)).toBe(true);
+    expect(b.tryConsume('a', 60_000)).toBe(false);
+  });
+
+  it('keeps keys independent and frees them on forget/sweep', () => {
+    const b = bucket(1, 1);
+    expect(b.tryConsume('a', 0)).toBe(true);
+    expect(b.tryConsume('b', 0)).toBe(true);
+    expect(b.tryConsume('a', 0)).toBe(false);
+    b.forget('a');
+    expect(b.tryConsume('a', 0)).toBe(true);
+    expect(b.sweep(60 * 60 * 1000)).toBe(2);
+    expect(b.size()).toBe(0);
   });
 });

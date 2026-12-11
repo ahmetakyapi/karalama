@@ -7,6 +7,7 @@ import type {
 } from '@karalama/shared';
 import { GameManager } from './game/GameManager';
 import { registerHandlers } from './socket/handlers';
+import { MAX_SOCKET_MESSAGE_BYTES } from './utils/drawValidation';
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 const CORS_ORIGINS = (process.env.CORS_ORIGIN || 'http://localhost:3000')
@@ -35,6 +36,8 @@ const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
     methods: ['GET', 'POST'],
   },
   transports: ['websocket', 'polling'],
+  // Explicit cap on any single message (socket.io's default, made visible).
+  maxHttpBufferSize: MAX_SOCKET_MESSAGE_BYTES,
 });
 
 const manager = new GameManager(io);
