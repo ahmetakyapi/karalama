@@ -8,6 +8,9 @@ import type {
 import { GameManager } from './game/GameManager';
 import { registerHandlers } from './socket/handlers';
 import { MAX_SOCKET_MESSAGE_BYTES } from './utils/drawValidation';
+import { installProcessGuards } from './utils/processGuard';
+
+installProcessGuards();
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 const CORS_ORIGINS = (process.env.CORS_ORIGIN || 'http://localhost:3000')
