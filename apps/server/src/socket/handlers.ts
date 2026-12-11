@@ -3,12 +3,20 @@ import type {
   ClientToServerEvents,
   ServerToClientEvents,
 } from '@karalama/shared';
-import { categories, CHAT_RATE_LIMIT_MS, MAX_BOTS } from '@karalama/shared';
+import { CHAT_RATE_LIMIT_MS, DEFAULT_ROOM_SETTINGS, MAX_BOTS } from '@karalama/shared';
 import { GameManager } from '../game/GameManager';
 import { nanoid } from 'nanoid';
 import { sanitizePlayerName, sanitizeAvatarColor, sanitizeChatMessage } from '../utils/nameFilter';
 import { RateLimiter, TokenBucketLimiter } from '../utils/rateLimit';
 import { sanitizeStroke, sanitizeFill, historyHasRoom } from '../utils/drawValidation';
+import {
+  isRecord,
+  sanitizeId,
+  sanitizeReaction,
+  sanitizeRoomCode,
+  sanitizeSettingsPatch,
+  sanitizeWordChoice,
+} from '../utils/eventValidation';
 
 const NAME_ERROR_MESSAGES: Record<string, string> = {
   INVALID: 'Geçersiz isim',
@@ -22,6 +30,10 @@ const NAME_ERROR_MESSAGES: Record<string, string> = {
 const chatLimiter = new RateLimiter({ intervalMs: CHAT_RATE_LIMIT_MS });
 // One bucket for every draw:* event: bursts of 60 (fast redo/undo), ~30/s sustained.
 const drawLimiter = new TokenBucketLimiter({ burst: 60, perSecond: 30 });
+// Room and game controls (create, join, settings, ready, kick, bots...).
+const roomLimiter = new TokenBucketLimiter({ burst: 10, perSecond: 2 });
+// Emoji reactions are broadcast to the whole room.
+const reactionLimiter = new TokenBucketLimiter({ burst: 6, perSecond: 2 });
 
 type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
 type GameServer = Server<ClientToServerEvents, ServerToClientEvents>;
@@ -29,6 +41,21 @@ type GameServer = Server<ClientToServerEvents, ServerToClientEvents>;
 export function registerHandlers(io: GameServer, manager: GameManager): void {
   io.on('connection', (socket: GameSocket) => {
     console.log(`[connect] ${socket.id}`);
+
+    /**
+     * Registers a handler that can never take the process down. socket.io
+     * runs listeners inside process.nextTick, so a throw there (e.g. from a
+     * `null` payload) is an uncaught exception that kills every room.
+     */
+    const on = (event: string, fn: (...args: unknown[]) => void): void => {
+      (socket as unknown as { on(e: string, l: (...a: unknown[]) => void): void }).on(event, (...args) => {
+        try {
+          fn(...args);
+        } catch (err) {
+          console.error(`[handler error] ${event} from ${socket.id}`, err);
+        }
+      });
+    };
 
     /** One socket sits in one room: leave the old one (with a goodbye). */
     const leaveCurrentRoom = () => {
@@ -48,7 +75,11 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     };
 
     // --- Room: Create ---
-    socket.on('room:create', ({ playerName, avatarColor, settings }) => {
+    on('room:create', (raw) => {
+      if (!isRecord(raw)) return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
+      const { playerName, avatarColor } = raw;
+      const settings = { ...DEFAULT_ROOM_SETTINGS, ...sanitizeSettingsPatch(raw.settings) };
       const nameCheck = sanitizePlayerName(playerName);
       if (!nameCheck.ok) {
         socket.emit('room:error', {
@@ -71,7 +102,15 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Room: Join ---
-    socket.on('room:join', ({ roomCode, playerName, avatarColor }) => {
+    on('room:join', (raw) => {
+      if (!isRecord(raw)) return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
+      const { playerName, avatarColor } = raw;
+      const roomCode = sanitizeRoomCode(raw.roomCode);
+      if (!roomCode) {
+        socket.emit('room:error', { code: 'ROOM_NOT_FOUND', message: 'Oda bulunamadı' });
+        return;
+      }
       const nameCheck = sanitizePlayerName(playerName);
       if (!nameCheck.ok) {
         socket.emit('room:error', {
@@ -128,12 +167,15 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Room: Leave ---
-    socket.on('room:leave', () => {
+    on('room:leave', () => {
       leaveCurrentRoom();
     });
 
     // --- Room: Kick ---
-    socket.on('room:kick', ({ playerId }) => {
+    on('room:kick', (raw) => {
+      const playerId = isRecord(raw) ? sanitizeId(raw.playerId) : null;
+      if (!playerId) return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.hostId !== socket.id) return;
@@ -153,20 +195,24 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Room: Update Settings ---
-    socket.on('room:updateSettings', (partial) => {
+    on('room:updateSettings', (raw) => {
+      const partial = sanitizeSettingsPatch(raw);
+      if (!partial) return;
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.hostId !== socket.id) return;
       if (room.phase !== 'WAITING') return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
 
       room.updateSettings(partial);
       io.to(room.code).emit('room:settingsUpdated', room.settings);
     });
 
     // --- Player: Ready ---
-    socket.on('player:ready', () => {
+    on('player:ready', () => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
       const player = room.players.get(socket.id);
       if (!player) return;
 
@@ -178,19 +224,21 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Game: Start ---
-    socket.on('game:start', () => {
+    on('game:start', () => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.hostId !== socket.id) return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
       room.startGame();
     });
 
     // --- Bots: Add ---
-    socket.on('room:addBot', () => {
+    on('room:addBot', () => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.hostId !== socket.id) return;
       if (room.phase !== 'WAITING') return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
 
       const existingBots = [...room.players.values()].filter((p) => p.isBot);
       if (existingBots.length >= MAX_BOTS) return;
@@ -212,7 +260,10 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Bots: Remove ---
-    socket.on('room:removeBot', ({ botId }) => {
+    on('room:removeBot', (raw) => {
+      const botId = isRecord(raw) ? sanitizeId(raw.botId) : null;
+      if (!botId) return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.hostId !== socket.id) return;
@@ -226,35 +277,35 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Vote Kick ---
-    socket.on('room:voteKick', ({ targetId }) => {
+    on('room:voteKick', (raw) => {
+      const targetId = isRecord(raw) ? sanitizeId(raw.targetId) : null;
+      if (!targetId) return;
+      if (!roomLimiter.tryConsume(socket.id)) return;
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       room.handleVoteKick(socket.id, targetId);
     });
 
     // --- Game: Word Selected ---
-    socket.on('game:wordSelected', ({ word }) => {
+    on('game:wordSelected', (raw) => {
+      const word = sanitizeWordChoice(raw);
+      if (!word) return;
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.currentDrawerId !== socket.id) return;
 
-      // Find difficulty from the word database
-      let difficulty: 1 | 2 | 3 = 1;
-      for (const cat of Object.values(categories)) {
-        const found = cat.words.find((w) => w.word === word);
-        if (found) {
-          difficulty = found.difficulty;
-          break;
-        }
-      }
+      // Only a word that was actually offered can be picked; its difficulty
+      // comes from the offer (custom words included).
+      const offered = room.wordOptions.find((o) => o.word === word);
+      if (!offered) return;
 
-      room.selectWord(word, difficulty);
+      room.selectWord(offered.word, offered.difficulty);
     });
 
     // --- Drawing Events ---
     // Payloads are validated and rebuilt before they are stored or relayed:
     // a bad stroke would otherwise reach every spectator and late joiner.
-    socket.on('draw:stroke', (data) => {
+    on('draw:stroke', (data) => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.currentDrawerId !== socket.id) return;
@@ -269,7 +320,7 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
       socket.to(room.code).emit('draw:stroke', stroke);
     });
 
-    socket.on('draw:fill', (data) => {
+    on('draw:fill', (data) => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.currentDrawerId !== socket.id) return;
@@ -280,7 +331,7 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
       socket.to(room.code).emit('draw:fill', fill);
     });
 
-    socket.on('draw:undo', () => {
+    on('draw:undo', () => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.currentDrawerId !== socket.id) return;
@@ -289,7 +340,7 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
       socket.to(room.code).emit('draw:undo');
     });
 
-    socket.on('draw:clear', () => {
+    on('draw:clear', () => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.currentDrawerId !== socket.id) return;
@@ -299,11 +350,14 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Reactions ---
-    socket.on('chat:reaction', ({ emoji }) => {
+    on('chat:reaction', (raw) => {
+      const emoji = sanitizeReaction(raw);
+      if (!emoji) return;
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       const player = room.players.get(socket.id);
       if (!player) return;
+      if (!reactionLimiter.tryConsume(socket.id)) return;
       socket.to(room.code).emit('chat:reaction', {
         emoji,
         playerId: player.id,
@@ -312,7 +366,7 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Game: Back to Lobby ---
-    socket.on('game:backToLobby', () => {
+    on('game:backToLobby', () => {
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
       if (room.hostId !== socket.id) return;
@@ -321,11 +375,12 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Chat ---
-    socket.on('chat:message', ({ text }) => {
+    on('chat:message', (raw) => {
+      if (!isRecord(raw)) return;
       const room = manager.getSocketRoom(socket.id);
       if (!room) return;
 
-      const trimmed = sanitizeChatMessage(text);
+      const trimmed = sanitizeChatMessage(raw.text);
       if (!trimmed) return;
 
       if (!chatLimiter.tryConsume(socket.id)) return;
@@ -374,7 +429,7 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
     });
 
     // --- Disconnect ---
-    socket.on('disconnect', () => {
+    on('disconnect', () => {
       console.log(`[disconnect] ${socket.id}`);
       const room = manager.getSocketRoom(socket.id);
       if (room) {
@@ -391,6 +446,8 @@ export function registerHandlers(io: GameServer, manager: GameManager): void {
       manager.removeSocket(socket.id);
       chatLimiter.forget(socket.id);
       drawLimiter.forget(socket.id);
+      roomLimiter.forget(socket.id);
+      reactionLimiter.forget(socket.id);
     });
   });
 }

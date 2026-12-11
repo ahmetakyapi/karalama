@@ -15,6 +15,10 @@ export const MAX_CHAT_LENGTH = 100;
 export const CHAT_RATE_LIMIT_MS = 500;
 export const DRAW_RATE_LIMIT_MS = 33; // ~30fps
 
+/** Reactions players can send; the server drops anything else. */
+export const REACTION_EMOJIS = ['👏', '🔥', '😂', '😮', '❤️', '💀'] as const;
+export type ReactionEmoji = (typeof REACTION_EMOJIS)[number];
+
 // Bot config
 export const MAX_BOTS = 5;
 export const BOT_NAMES = [

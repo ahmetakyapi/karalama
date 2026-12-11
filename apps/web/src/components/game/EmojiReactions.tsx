@@ -2,10 +2,10 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { REACTION_EMOJIS, type ReactionEmoji } from '@karalama/shared';
 import { getSocket } from '@/lib/socket';
 
-const REACTION_EMOJIS = ['👏', '🔥', '😂', '😮', '❤️', '💀'] as const;
-const REACTION_LABELS: Record<(typeof REACTION_EMOJIS)[number], string> = {
+const REACTION_LABELS: Record<ReactionEmoji, string> = {
   '👏': 'Alkış',
   '🔥': 'Ateş',
   '😂': 'Kahkaha',

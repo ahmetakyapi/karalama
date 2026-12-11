@@ -8,6 +8,7 @@ import type {
   RoundEndData,
   GameEndData,
   PodiumEntry,
+  WordOption,
   ClientToServerEvents,
   ServerToClientEvents,
 } from '@karalama/shared';
@@ -56,6 +57,8 @@ export class Room {
   guessOrder: number;
   roundScores: Map<string, number>;
   drawHistory: DrawStroke[];
+  /** Words offered to the current drawer; a pick must be one of these. */
+  wordOptions: WordOption[];
   timeLeft: number;
 
   private timerRef: ReturnType<typeof setInterval> | null;
@@ -93,6 +96,7 @@ export class Room {
     this.guessOrder = 0;
     this.roundScores = new Map();
     this.drawHistory = [];
+    this.wordOptions = [];
     this.timeLeft = 0;
 
     this.timerRef = null;
@@ -284,6 +288,7 @@ export class Room {
 
     // Send word options to drawer
     const options = this.wordPicker.pickOptions(this.settings.wordCount);
+    this.wordOptions = options;
     const drawer = this.players.get(drawerId);
 
     if (drawer?.isBot) {
@@ -540,6 +545,7 @@ export class Room {
     this.drawOrder = [];
     this.currentWord = null;
     this.drawHistory = [];
+    this.wordOptions = [];
     for (const p of this.players.values()) {
       p.score = 0;
       p.isReady = false;
