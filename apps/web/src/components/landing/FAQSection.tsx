@@ -63,7 +63,7 @@ export default function FAQSection() {
   ]);
   const [typing, setTyping] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
-  const timer = useRef<ReturnType<typeof setTimeout>>();
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   useEffect(() => () => clearTimeout(timer.current), []);
   useEffect(() => {
